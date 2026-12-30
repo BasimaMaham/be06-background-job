@@ -7,9 +7,11 @@ import inngest.fast_api
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+logger = logging.getLogger("uvicorn")
+
 inngest_client = inngest.Inngest(
     app_id="report-api",
-    logger=logging.getLogger("uvicorn"),
+    logger=logger,
     is_production=False,
 )
 
@@ -65,6 +67,19 @@ async def make_report(ctx: inngest.Context) -> dict:
     return await ctx.step.run("build-report", build_report)
 
 
+@inngest_client.create_function(
+    fn_id="heartbeat",
+    trigger=inngest.TriggerCron(cron="* * * * *"),
+)
+async def heartbeat(ctx: inngest.Context) -> dict:
+    pending = sum(1 for r in reports.values() if r["status"] == "pending")
+    done = sum(1 for r in reports.values() if r["status"] == "done")
+    failed = sum(1 for r in reports.values() if r["status"] == "failed")
+    summary = f"Heartbeat: pending={pending}, done={done}, failed={failed}"
+    logger.info(summary)
+    return {"summary": summary, "pending": pending, "done": done, "failed": failed}
+
+
 app = FastAPI(title="Background Job API (BE-06)")
 
 
@@ -113,4 +128,4 @@ def get_report(report_id: str):
     return report
 
 
-inngest.fast_api.serve(app, inngest_client, [say_hello, make_report])
+inngest.fast_api.serve(app, inngest_client, [say_hello, make_report, heartbeat])
