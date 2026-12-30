@@ -1,15 +1,24 @@
 ﻿import logging
-from datetime import timedelta
+import uuid
+from datetime import datetime, timedelta, timezone
 
 import inngest
 import inngest.fast_api
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
 
 inngest_client = inngest.Inngest(
     app_id="report-api",
     logger=logging.getLogger("uvicorn"),
     is_production=False,
 )
+
+# In-memory store (resets when the server restarts)
+reports: dict[str, dict] = {}
+
+
+class ReportRequest(BaseModel):
+    topic: str
 
 
 @inngest_client.create_function(
@@ -21,6 +30,35 @@ async def say_hello(ctx: inngest.Context) -> str:
     return "Hello from the background!"
 
 
+@inngest_client.create_function(
+    fn_id="make-report",
+    trigger=inngest.TriggerEvent(event="report/requested"),
+)
+async def make_report(ctx: inngest.Context) -> dict:
+    report_id = ctx.event.data["id"]
+    topic = ctx.event.data["topic"]
+
+    # Step 1: stand-in for slow work (AI call, big export, etc.)
+    await ctx.step.sleep("do-the-slow-work", timedelta(seconds=8))
+
+    # Step 2: build the result and save it
+    def build_report() -> dict:
+        result = {
+            "topic": topic,
+            "summary": f"Completed background report for '{topic}'.",
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        reports[report_id] = {
+            "id": report_id,
+            "topic": topic,
+            "status": "done",
+            "result": result,
+        }
+        return result
+
+    return await ctx.step.run("build-report", build_report)
+
+
 app = FastAPI(title="Background Job API (BE-06)")
 
 
@@ -29,4 +67,31 @@ def health():
     return {"status": "ok"}
 
 
-inngest.fast_api.serve(app, inngest_client, [say_hello])
+@app.post("/reports", status_code=202)
+async def create_report(payload: ReportRequest):
+    report_id = uuid.uuid4().hex[:12]
+    reports[report_id] = {
+        "id": report_id,
+        "topic": payload.topic,
+        "status": "pending",
+    }
+
+    await inngest_client.send(
+        inngest.Event(
+            name="report/requested",
+            data={"id": report_id, "topic": payload.topic},
+        )
+    )
+
+    return {"id": report_id, "status": "pending"}
+
+
+@app.get("/reports/{report_id}")
+def get_report(report_id: str):
+    report = reports.get(report_id)
+    if not report:
+        raise HTTPException(status_code=404, detail="Report not found")
+    return report
+
+
+inngest.fast_api.serve(app, inngest_client, [say_hello, make_report])
