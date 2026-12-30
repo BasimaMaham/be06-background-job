@@ -4,8 +4,8 @@ from datetime import datetime, timedelta, timezone
 
 import inngest
 import inngest.fast_api
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 
 inngest_client = inngest.Inngest(
     app_id="report-api",
@@ -15,10 +15,6 @@ inngest_client = inngest.Inngest(
 
 # In-memory store (resets when the server restarts)
 reports: dict[str, dict] = {}
-
-
-class ReportRequest(BaseModel):
-    topic: str
 
 
 @inngest_client.create_function(
@@ -33,6 +29,7 @@ async def say_hello(ctx: inngest.Context) -> str:
 @inngest_client.create_function(
     fn_id="make-report",
     trigger=inngest.TriggerEvent(event="report/requested"),
+    retries=2,
 )
 async def make_report(ctx: inngest.Context) -> dict:
     report_id = ctx.event.data["id"]
@@ -43,6 +40,15 @@ async def make_report(ctx: inngest.Context) -> dict:
 
     # Step 2: build the result and save it
     def build_report() -> dict:
+        if topic.lower() == "fail":
+            reports[report_id] = {
+                "id": report_id,
+                "topic": topic,
+                "status": "failed",
+                "error": "The report oven is broken!",
+            }
+            raise RuntimeError("The report oven is broken!")
+
         result = {
             "topic": topic,
             "summary": f"Completed background report for '{topic}'.",
@@ -68,18 +74,31 @@ def health():
 
 
 @app.post("/reports", status_code=202)
-async def create_report(payload: ReportRequest):
+async def create_report(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    topic = body.get("topic") if isinstance(body, dict) else None
+    if not topic or not isinstance(topic, str) or not topic.strip():
+        return JSONResponse(
+            status_code=400,
+            content={"detail": "Field 'topic' is required"},
+        )
+
+    topic = topic.strip()
     report_id = uuid.uuid4().hex[:12]
     reports[report_id] = {
         "id": report_id,
-        "topic": payload.topic,
+        "topic": topic,
         "status": "pending",
     }
 
     await inngest_client.send(
         inngest.Event(
             name="report/requested",
-            data={"id": report_id, "topic": payload.topic},
+            data={"id": report_id, "topic": topic},
         )
     )
 
